@@ -47,7 +47,7 @@ import java.util.concurrent.ThreadLocalRandom;
  *     <li>增删改统一写成 INSERT：带单调递增的 {@code _version}，删除写 {@code _is_deleted=1}，
  *     由 ReplacingMergeTree 合并为每个主键的最新状态，重复写入是幂等的；</li>
  *     <li>按表缓冲，达到批次大小或间隔时间后写出；checkpoint 时写出全部缓冲，保证至少一次；</li>
- *     <li>DDL 屏障：DDL 到达后先写出该表缓冲，并暂存 DDL 及该表之后的事件，等下一个 checkpoint 完成后再执行 DDL、
+ *     <li>DDL 屏障：DDL 到达后先写出该库缓冲，并暂存 DDL 及该库之后的事件，等下一个 checkpoint 完成后再执行 DDL、
  *     写入暂存事件。这样任何故障恢复都只会回放 DDL 之后的数据，不会出现“目标表结构已变更、又回放变更前的数据”
  *     （否则列改名会被当成删除、类型变更后回放旧值会写入失败）；</li>
  *     <li>只写目标表中存在的列：源表已删除的列在回放的旧数据中出现时忽略该列而不是写入失败。</li>
@@ -72,12 +72,14 @@ public class ClickHouseWriter extends KeyedProcessFunction<String, ChangeEvent, 
     private transient SchemaSynchronizer synchronizer;
     private transient ZoneId timeZone;
     private transient Map<String, TableBuffer> buffers;
+    /** 每库只调度一个批量刷新时间。checkpoint 会清空缓冲，恢复时无需沿用旧批次的调度。 */
+    private transient Map<String, Long> flushTimers;
     private transient Set<String> warnedNoPrimaryKey;
     private transient Set<String> warnedMissingColumns;
     /** 目标表现有列缓存：key → 列名集合 */
     private transient Map<String, Set<String>> targetColumns;
     private transient ListState<Long> versionState;
-    /** DDL 屏障暂存的事件（按表的 keyed state） */
+    /** DDL 屏障暂存的事件（按库的 keyed state） */
     private transient ListState<PendingEntry> pendingState;
     /** 最近一次执行 snapshotState 的 checkpoint 编号 */
     private transient long lastSnapshotId;
@@ -103,6 +105,7 @@ public class ClickHouseWriter extends KeyedProcessFunction<String, ChangeEvent, 
         synchronizer = new SchemaSynchronizer(client, config);
         timeZone = config.getSourceServerTimeZone();
         buffers = new HashMap<>();
+        flushTimers = new HashMap<>();
         warnedNoPrimaryKey = new HashSet<>();
         warnedMissingColumns = new HashSet<>();
         targetColumns = new HashMap<>();
@@ -152,9 +155,10 @@ public class ClickHouseWriter extends KeyedProcessFunction<String, ChangeEvent, 
             if (writable == null) {
                 return;
             }
-            buffer = new TableBuffer(event.database, event.table, event.columns, writable);
+            long flushAt = timerService.currentProcessingTime() + config.getSinkBatchIntervalMs();
+            buffer = new TableBuffer(event.database, event.table, event.columns, writable, flushAt);
             buffers.put(key, buffer);
-            timerService.registerProcessingTimeTimer(timerService.currentProcessingTime() + config.getSinkBatchIntervalMs());
+            scheduleFlush(event.database, flushAt, timerService);
         }
 
         long sizeBefore = buffer.data.size();
@@ -190,21 +194,46 @@ public class ClickHouseWriter extends KeyedProcessFunction<String, ChangeEvent, 
         }
     }
 
+    private void scheduleFlush(String database, long flushAt, TimerService timerService) {
+        if (flushTimers.putIfAbsent(database, flushAt) == null) {
+            timerService.registerProcessingTimeTimer(flushAt);
+        }
+    }
+
     @Override
     public void onTimer(long timestamp, OnTimerContext ctx, Collector<Void> out) throws Exception {
         String database = ctx.getCurrentKey();
-        drainPending(database, ctx.timerService());
-        flushDatabase(database);
+        boolean flushTimer = flushTimers.remove(database, timestamp);
+        if (pendingState.get().iterator().hasNext()) {
+            drainPending(database, ctx.timerService());
+            flushDatabase(database);
+        } else if (flushTimer) {
+            // 满批或 checkpoint 可能已写出原批次，按当前批次的到期时间重新判断。
+            long next = flushDue(database, ctx.timerService().currentProcessingTime());
+            if (next != Long.MAX_VALUE) {
+                scheduleFlush(database, next, ctx.timerService());
+            }
+        }
     }
 
     /** 写出某个库所有表的缓冲 */
     private void flushDatabase(String database) throws Exception {
+        flushDue(database, Long.MAX_VALUE);
+    }
+
+    private long flushDue(String database, long cutoff) throws Exception {
+        long next = Long.MAX_VALUE;
         for (String key : new ArrayList<>(buffers.keySet())) {
             TableBuffer buffer = buffers.get(key);
             if (buffer != null && buffer.database.equals(database)) {
-                flush(key);
+                if (buffer.flushAt <= cutoff) {
+                    flush(key);
+                } else {
+                    next = Math.min(next, buffer.flushAt);
+                }
             }
         }
+        return next;
     }
 
     private void registerPendingCheck(TimerService timerService) {
@@ -217,9 +246,6 @@ public class ClickHouseWriter extends KeyedProcessFunction<String, ChangeEvent, 
     private void drainPending(String database, TimerService timerService) throws Exception {
         List<PendingEntry> entries = new ArrayList<>();
         pendingState.get().forEach(entries::add);
-        if (entries.isEmpty()) {
-            return;
-        }
         int i = 0;
         for (; i < entries.size(); i++) {
             PendingEntry entry = entries.get(i);
@@ -485,14 +511,16 @@ public class ClickHouseWriter extends KeyedProcessFunction<String, ChangeEvent, 
         final List<String> columns;
         /** 与 columns 对应，false 表示目标表没有该列、不写入 */
         final boolean[] writable;
+        final long flushAt;
         final ExposedByteArrayOutputStream data = new ExposedByteArrayOutputStream(64 * 1024);
         int rows;
 
-        TableBuffer(String database, String table, List<String> columns, boolean[] writable) {
+        TableBuffer(String database, String table, List<String> columns, boolean[] writable, long flushAt) {
             this.database = database;
             this.table = table;
             this.columns = columns;
             this.writable = writable;
+            this.flushAt = flushAt;
         }
 
         List<String> quotedColumns() {

@@ -254,6 +254,53 @@ class ClickHouseWriterTest {
     }
 
     @Test
+    void staggeredTablesFlushAtTheirOwnDeadlines() throws Exception {
+        tables.put("demo.t_order", tables.get("demo.t_user"));
+        try (KeyedOneInputStreamOperatorTestHarness<String, ChangeEvent, Void> h = harness()) {
+            h.open();
+            h.setProcessingTime(0);
+            h.processElement(dml(ChangeEvent.Op.CREATE, null, new Object[]{1L, "a"}), 0);
+            h.setProcessingTime(900);
+            ChangeEvent order = dml(ChangeEvent.Op.CREATE, null, new Object[]{2L, "b"});
+            order.table = "t_order";
+            h.processElement(order, 0);
+            int timers = h.numProcessingTimeTimers();
+            h.setProcessingTime(1000);
+            assertEquals(1, inserts.size());
+            assertTrue(inserts.get(0)[0].contains("`t_user`"));
+            assertEquals(1, timers, "同库只需调度最近一次到期");
+            h.setProcessingTime(1800);
+            h.processElement(dml(ChangeEvent.Op.CREATE, null, new Object[]{3L, "c"}), 0);
+            h.setProcessingTime(1900);
+            assertEquals(2, inserts.size());
+            assertTrue(inserts.get(1)[0].contains("`t_order`"));
+            h.setProcessingTime(2800);
+            assertEquals(3, inserts.size());
+            assertEquals("3", rows().get(2)[0]);
+            assertEquals(0, h.numProcessingTimeTimers());
+        }
+    }
+
+    @Test
+    void fullBatchTimerDoesNotFlushNextBatch() throws Exception {
+        config = config.withOverrides(Map.of("sink.batch.size", "2"));
+        try (KeyedOneInputStreamOperatorTestHarness<String, ChangeEvent, Void> h = harness()) {
+            h.open();
+            h.setProcessingTime(0);
+            h.processElement(dml(ChangeEvent.Op.CREATE, null, new Object[]{1L, "a"}), 0);
+            h.processElement(dml(ChangeEvent.Op.CREATE, null, new Object[]{2L, "b"}), 0);
+            assertEquals(1, inserts.size());
+            h.setProcessingTime(900);
+            h.processElement(dml(ChangeEvent.Op.CREATE, null, new Object[]{3L, "c"}), 0);
+            h.setProcessingTime(1000);
+            assertEquals(1, inserts.size());
+            h.setProcessingTime(1900);
+            assertEquals(2, inserts.size());
+            assertEquals("3", rows().get(2)[0]);
+        }
+    }
+
+    @Test
     void flushesAllBuffersWhenTotalBufferedBytesExceedLimit() throws Exception {
         config = config.withOverrides(Map.of("sink.buffer.max-total-bytes", "60"));
         tables.put("demo.t_order", List.of("id", "name", "_version", "_is_deleted", "_op", "_source_ts", "_synced_at"));
